@@ -137,19 +137,33 @@ S3, Secrets Manager, CloudWatch 같은 AWS 서비스는 VPC 엔드포인트로 �
 
 <br>
 
+#### 핵심 변경 코드
+아래 코드에서 `-` 줄(빨강)은 수정 전, `+` 줄(초록)은 수정 후입니다. 전체 변경분은 [diff/upload-blocking-fix.diff](diff/upload-blocking-fix.diff)에 있습니다.
+
 #### 업로드 확인 – 전용 검증 풀에서 병렬 실행
-```python
-# S3 원본 검증은 동기 boto3 호출 → 전용 검증 풀에서 병렬 실행
-loop = asyncio.get_running_loop()
-verify_errors = await asyncio.gather(
-    *(
-        loop.run_in_executor(
-            verify_executor(), _verify_direct_upload, s3_service, event_id, upload
-        )
-        for upload in uploads
-    )
-)
+```diff
+-originals_prefix = f"events/{event_id}/originals/"
+-for upload in uploads:
+-    # ... 경로 확인 생략
+-    try:
+-        check_uploaded_object(
+-            s3_service.s3_client,
+-            s3_service.bucket_name,
+-            upload.file_key,
+-            upload.original_filename,
+-        )
++# S3 원본 검증은 동기 boto3 호출 → 전용 검증 풀에서 병렬 실행
++loop = asyncio.get_running_loop()
++verify_errors = await asyncio.gather(
++    *(
++        loop.run_in_executor(
++            verify_executor(), _verify_direct_upload, s3_service, event_id, upload
++        )
++        for upload in uploads
++    )
++)
 ```
+- 수정 전에는 `async` 함수 안에서 동기 boto3 조회를 사진 수만큼 차례로 실행해, 그동안 이벤트 루프가 멈춤
 - 사진마다 S3 확인을 전용 검증 풀(4개)에 맡겨 이벤트 루프가 기다리지 않음
 - `asyncio.gather`로 여러 장을 함께 확인
 - 실패한 사진은 오류 목록에 모아 응답
@@ -199,6 +213,36 @@ async def thumbnail_job(event_id, upload_id):
 - 썸네일 실패가 업로드 확인 응답을 깨뜨리지 않도록 예외를 단계와 함께 기록하고 넘김
 - 10초 넘는 작업은 1분에 한 번만 경고해 로그가 넘치지 않게 함
 - 50건마다 처리, 대기, 실패 수를 남겨 진행 상황을 확인
+
+<br>
+
+#### 그 밖에 고친 곳
+```diff
+ # s3_service.py: 썸네일 업로드
+-# S3에 업로드
+-self.s3_client.put_object(
++# S3에 업로드 (동기 boto3 호출이라 스레드에서 실행)
++await asyncio.to_thread(
++    self.s3_client.put_object,
+     Bucket=self.bucket_name,
+```
+- 썸네일을 S3에 올리는 동기 호출도 이벤트 루프 밖 스레드에서 실행
+
+```diff
+ # image_optimizer.py: 썸네일 변환
+-try:
+-    return await asyncio.to_thread(
+-        ImageOptimizer._optimize_thumbnail_sync, file_content
+-    )
+-except Exception as e:
+-    logger.error(f"썸네일 이미지 최적화 실패: {e}")
+-    return file_content
++return await asyncio.to_thread(
++    ImageOptimizer._optimize_thumbnail_sync, file_content
++)
+```
+- 수정 전에는 변환에 실패하면 원본을 그대로 돌려줘, 원본이 썸네일 자리에 올라감
+- 이제 예외를 올려 그 사진의 썸네일만 건너뜀
 
 <br>
 
