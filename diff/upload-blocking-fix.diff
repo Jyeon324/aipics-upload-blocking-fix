@@ -1,0 +1,390 @@
+diff --git a/apps/api/src/app/config/settings.py b/apps/api/src/app/config/settings.py
+index dcd0cbb..5a435fe 100644
+--- a/apps/api/src/app/config/settings.py
++++ b/apps/api/src/app/config/settings.py
+@@ -197,6 +197,8 @@ class Settings(BaseSettings):
+         "xlsx",
+     ]
+     THUMBNAIL_SIZE: str = "300x300"
++    # 서버 썸네일 동시 작업 수(다운로드~업로드). 0 이면 서버 썸네일 예약 안 함 (#142)
++    THUMBNAIL_CONCURRENCY: int = 1
+ 
+     # AWS S3 설정 (선택사항) - S3Service에서 사용
+     AWS_REGION: str = "ap-northeast-2"
+diff --git a/apps/api/src/app/main.py b/apps/api/src/app/main.py
+index f8004a4..c8a7d68 100644
+--- a/apps/api/src/app/main.py
++++ b/apps/api/src/app/main.py
+@@ -35,6 +35,8 @@ logging.basicConfig(
+     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+     handlers=log_handlers,
+ )
++# 업로드·썸네일 요약 로그만 INFO (전역 레벨과 무관, #142)
++logging.getLogger("app.thumb").setLevel(logging.INFO)
+ 
+ logger = logging.getLogger(__name__)
+ 
+diff --git a/apps/api/src/app/routers/events/photos.py b/apps/api/src/app/routers/events/photos.py
+index bbc1962..7a13ae8 100644
+--- a/apps/api/src/app/routers/events/photos.py
++++ b/apps/api/src/app/routers/events/photos.py
+@@ -5,6 +5,7 @@
+ import asyncio
+ import json
+ import logging
++import time
+ import uuid
+ from datetime import datetime
+ from typing import Any, Dict, List, Optional, Sequence, TypeVar
+@@ -37,6 +38,13 @@ from ...models.photo_upload_log import PhotoUploadLog
+ from ...schemas.event import EventImageInfo, EventImageListResponse
+ from ...services.s3_service import S3Service
+ from ...services.storage_quota import check_quota
++from ...services.thumbnail_jobs import (
++    thumb_logger,
++    thumbnail_concurrency,
++    thumbnail_executor,
++    thumbnail_job,
++    verify_executor,
++)
+ from ...utils.image_optimizer import ImageOptimizer
+ from ...utils.upload_limits import PHOTO_MAX_BYTES, check_uploaded_object
+ 
+@@ -134,55 +142,44 @@ class ConfirmUploadsRequest(BaseModel):
+     uploads: List[ConfirmUploadItem]
+ 
+ 
+-async def generate_thumbnail_background(
+-    file_content: bytes,
++def _download_original(s3_service: S3Service, file_key: str) -> bytes:
++    response = s3_service.s3_client.get_object(
++        Bucket=s3_service.bucket_name, Key=file_key
++    )
++    content: bytes = response["Body"].read()
++    return content
++
++
++async def generate_thumbnails_from_s3(
++    file_key: str,
+     upload_id: str,
+     event_id: UUID,
+     metadata: dict[str, Any],
+     s3_service: S3Service,
+ ) -> None:
+     """
+-    백그라운드에서 썸네일을 생성하고 업로드
++    S3 원본을 받아 썸네일 생성·업로드 (전용 풀·세마포어 경유, #142)
+     썸네일 키: events/{event_id}/thumbnails/{upload_id}.webp
++    실패는 thumbnail_job 이 단계(download/optimize/upload)와 함께 기록
+     """
+-    try:
+-        webp_filename = f"{upload_id}.webp"
++    if thumbnail_concurrency() <= 0:
++        return
++    async with thumbnail_job(event_id, upload_id) as job:
++        loop = asyncio.get_running_loop()
++        file_content = await loop.run_in_executor(
++            thumbnail_executor(), _download_original, s3_service, file_key
++        )
++        job.stage = "optimize"
+         thumbnail_content = await ImageOptimizer.optimize_thumbnail_image(file_content)
++        del file_content  # 업로드 중 원본을 들고 있지 않음
++        job.stage = "upload"
+         await s3_service.upload_file_content(
+             file_content=thumbnail_content,
+-            filename=webp_filename,
++            filename=f"{upload_id}.webp",
+             directory=f"events/{event_id}/thumbnails",
+             metadata=metadata,
+             content_type="image/webp",
+         )
+-        logger.info(f"썸네일 생성 완료: {webp_filename}")
+-
+-    except Exception as e:
+-        logger.error(f"백그라운드 썸네일 생성 실패: upload_id={upload_id} - {e}")
+-
+-
+-async def generate_thumbnails_from_s3(
+-    file_key: str,
+-    upload_id: str,
+-    event_id: UUID,
+-    metadata: dict[str, Any],
+-    s3_service: S3Service,
+-) -> None:
+-    """S3에 업로드된 원본 파일을 다운로드하여 썸네일 생성"""
+-    try:
+-        loop = asyncio.get_event_loop()
+-        response = await loop.run_in_executor(
+-            None,
+-            lambda: s3_service.s3_client.get_object(
+-                Bucket=s3_service.bucket_name, Key=file_key
+-            ),
+-        )
+-        file_content = response["Body"].read()
+-        await generate_thumbnail_background(
+-            file_content, upload_id, event_id, metadata, s3_service
+-        )
+-    except Exception as e:
+-        logger.error(f"S3 원본 파일 기반 썸네일 생성 실패: {file_key} - {e}")
+ 
+ 
+ @router.post(
+@@ -281,6 +278,34 @@ async def generate_upload_presigned_urls(
+     return PresignedUrlsBatchResponse(urls=urls, expires_in=EXPIRATION)
+ 
+ 
++def _verify_direct_upload(
++    s3_service: S3Service, event_id: UUID, upload: ConfirmUploadItem
++) -> Optional[str]:
++    """직접 업로드 원본 검증 (검증 풀 스레드에서 실행). 통과면 None, 거부면 오류 메시지"""
++    originals_prefix = f"events/{event_id}/originals/"
++    if not upload.file_key.startswith(originals_prefix) or ".." in upload.file_key:
++        return "잘못된 파일 경로입니다."
++    try:
++        check_uploaded_object(
++            s3_service.s3_client,
++            s3_service.bucket_name,
++            upload.file_key,
++            upload.original_filename,
++        )
++    except HTTPException as rejected:
++        try:
++            s3_service.s3_client.delete_object(
++                Bucket=s3_service.bucket_name, Key=upload.file_key
++            )
++        except Exception as e:
++            logger.error(f"거부된 업로드 삭제 실패: {upload.file_key} - {e}")
++        return str(rejected.detail)
++    except Exception as e:
++        logger.error(f"업로드 원본 확인 실패: {upload.original_filename} - {e}")
++        return str(e)
++    return None
++
++
+ @router.post(
+     "/{event_id}/photos/confirm-upload",
+     response_model=None,
+@@ -329,41 +354,25 @@ async def confirm_direct_uploads(
+     failed = 0
+     errors: List[Dict[str, str]] = []
+ 
+-    originals_prefix = f"events/{event_id}/originals/"
+-    for upload in uploads:
+-        if not upload.file_key.startswith(originals_prefix) or ".." in upload.file_key:
+-            errors.append(
+-                {
+-                    "filename": upload.original_filename,
+-                    "error": "잘못된 파일 경로입니다.",
+-                }
+-            )
+-            failed += 1
+-            continue
+-        try:
+-            check_uploaded_object(
+-                s3_service.s3_client,
+-                s3_service.bucket_name,
+-                upload.file_key,
+-                upload.original_filename,
+-            )
+-        except HTTPException as rejected:
+-            try:
+-                s3_service.s3_client.delete_object(
+-                    Bucket=s3_service.bucket_name, Key=upload.file_key
+-                )
+-            except Exception as e:
+-                logger.error(f"거부된 업로드 삭제 실패: {upload.file_key} - {e}")
+-            errors.append(
+-                {"filename": upload.original_filename, "error": str(rejected.detail)}
++    # S3 원본 검증은 동기 boto3 호출 → 전용 검증 풀에서 병렬 실행 (#142)
++    loop = asyncio.get_running_loop()
++    check_started = time.monotonic()
++    verify_errors = await asyncio.gather(
++        *(
++            loop.run_in_executor(
++                verify_executor(), _verify_direct_upload, s3_service, event_id, upload
+             )
++            for upload in uploads
++        )
++    )
++    check_ms = int((time.monotonic() - check_started) * 1000)
++    schedule_thumbnails = thumbnail_concurrency() > 0
++
++    for upload, verify_error in zip(uploads, verify_errors):
++        if verify_error is not None:
++            errors.append({"filename": upload.original_filename, "error": verify_error})
+             failed += 1
+             continue
+-        except Exception as e:
+-            errors.append({"filename": upload.original_filename, "error": str(e)})
+-            failed += 1
+-            logger.error(f"업로드 원본 확인 실패: {upload.original_filename} - {e}")
+-            continue
+         try:
+             file_url = f"https://{s3_service.bucket_name}.s3.{s3_service.region}.amazonaws.com/{upload.file_key}"
+             metadata = {
+@@ -400,14 +409,15 @@ async def confirm_direct_uploads(
+             upload_id_from_key = (
+                 key_parts[-2] if len(key_parts) >= 2 else upload.upload_id
+             )
+-            background_tasks.add_task(
+-                generate_thumbnails_from_s3,
+-                upload.file_key,
+-                upload_id_from_key,
+-                event_id,
+-                metadata,
+-                s3_service,
+-            )
++            if schedule_thumbnails:
++                background_tasks.add_task(
++                    generate_thumbnails_from_s3,
++                    upload.file_key,
++                    upload_id_from_key,
++                    event_id,
++                    metadata,
++                    s3_service,
++                )
+ 
+             confirmed += 1
+ 
+@@ -426,6 +436,13 @@ async def confirm_direct_uploads(
+     logger.info(
+         f"업로드 확인 완료: {confirmed}성공, {failed}실패 - event_id={event_id}"
+     )
++    thumb_logger.info(
++        "confirm event_id=%s confirmed=%d failed=%d check_ms=%d",
++        event_id,
++        confirmed,
++        failed,
++        check_ms,
++    )
+     return {"confirmed": confirmed, "failed": failed, "errors": errors}
+ 
+ 
+diff --git a/apps/api/src/app/routers/media/upload.py b/apps/api/src/app/routers/media/upload.py
+index 85b81b1..f810176 100644
+--- a/apps/api/src/app/routers/media/upload.py
++++ b/apps/api/src/app/routers/media/upload.py
+@@ -28,6 +28,7 @@ from app.dependencies.s3 import get_s3_service
+ from app.models.event import Event
+ from app.models.photo_upload_log import PhotoUploadLog
+ from app.services.s3_service import S3Service
++from app.services.thumbnail_jobs import thumbnail_concurrency, thumbnail_job
+ from app.utils.image_optimizer import ImageOptimizer
+ from app.utils.upload_limits import (
+     PHOTO_FORMATS,
+@@ -115,24 +116,22 @@ async def _generate_thumbnails_background(
+     metadata: dict[str, Any],
+     s3_service: S3Service,
+ ) -> None:
+-    """백그라운드에서 썸네일 생성 후 S3 업로드."""
+-
+-    base_filename = unique_filename.rsplit(".", 1)[0] + ".webp"
+-
+-    async def _upload_thumbnail() -> None:
+-        try:
+-            content = await ImageOptimizer.optimize_thumbnail_image(file_content)
+-            await s3_service.upload_file_content(
+-                file_content=content,
+-                filename=base_filename,
+-                directory=f"events/{event_id}/thumbnails",
+-                metadata=metadata,
+-                content_type="image/webp",
+-            )
+-        except Exception as e:
+-            logger.error(f"썸네일 생성 실패: {base_filename} - {e}")
+-
+-    await _upload_thumbnail()
++    """백그라운드에서 썸네일 생성 후 S3 업로드 (confirm 과 같은 세마포어 경유, #142)."""
++    if thumbnail_concurrency() <= 0:
++        return
++
++    upload_id = unique_filename.rsplit(".", 1)[0]
++    async with thumbnail_job(event_id, upload_id) as job:
++        job.stage = "optimize"
++        content = await ImageOptimizer.optimize_thumbnail_image(file_content)
++        job.stage = "upload"
++        await s3_service.upload_file_content(
++            file_content=content,
++            filename=f"{upload_id}.webp",
++            directory=f"events/{event_id}/thumbnails",
++            metadata=metadata,
++            content_type="image/webp",
++        )
+ 
+ 
+ async def _upload_single(
+@@ -179,14 +178,15 @@ async def _upload_single(
+         content_type=content_type,
+     )
+ 
+-    background_tasks.add_task(
+-        _generate_thumbnails_background,
+-        file_content,
+-        unique_filename,
+-        event_id,
+-        metadata,
+-        s3_service,
+-    )
++    if thumbnail_concurrency() > 0:
++        background_tasks.add_task(
++            _generate_thumbnails_background,
++            file_content,
++            unique_filename,
++            event_id,
++            metadata,
++            s3_service,
++        )
+ 
+     # DB 업로드 로그 저장
+     try:
+diff --git a/apps/api/src/app/services/s3_service.py b/apps/api/src/app/services/s3_service.py
+index be67b2a..644d143 100644
+--- a/apps/api/src/app/services/s3_service.py
++++ b/apps/api/src/app/services/s3_service.py
+@@ -384,8 +384,9 @@ class S3Service:
+                 encoded_metadata = self._encode_metadata(metadata)
+                 extra_args["Metadata"] = encoded_metadata
+ 
+-            # S3에 업로드
+-            self.s3_client.put_object(
++            # S3에 업로드 (동기 boto3 호출이라 스레드에서 실행, #142)
++            await asyncio.to_thread(
++                self.s3_client.put_object,
+                 Bucket=self.bucket_name,
+                 Key=file_key,
+                 Body=file_content,
+diff --git a/apps/api/src/app/utils/image_optimizer.py b/apps/api/src/app/utils/image_optimizer.py
+index 1e146d4..fa31693 100644
+--- a/apps/api/src/app/utils/image_optimizer.py
++++ b/apps/api/src/app/utils/image_optimizer.py
+@@ -123,6 +123,8 @@ class ImageOptimizer:
+     @staticmethod
+     def _optimize_thumbnail_sync(file_content: bytes) -> bytes:
+         image: Image.Image = Image.open(io.BytesIO(file_content))
++        # JPEG 은 디코드 단계에서 축소(메모리·CPU 절감). 그 외 형식은 무시됨 (#142)
++        image.draft("RGB", (800, 600))
+         optimized_image = ImageOptimizer._optimize_image(
+             image=image,
+             max_width=ImageOptimizer.THUMBNAIL_MAX_WIDTH,
+@@ -142,14 +144,13 @@ class ImageOptimizer:
+ 
+     @staticmethod
+     async def optimize_thumbnail_image(file_content: bytes) -> bytes:
+-        """썸네일 이미지 최적화 (스레드 풀에서 실행하여 이벤트 루프 블로킹 방지)"""
+-        try:
+-            return await asyncio.to_thread(
+-                ImageOptimizer._optimize_thumbnail_sync, file_content
+-            )
+-        except Exception as e:
+-            logger.error(f"썸네일 이미지 최적화 실패: {e}")
+-            return file_content
++        """썸네일 이미지 최적화 (스레드 풀에서 실행하여 이벤트 루프 블로킹 방지)
++
++        실패 시 예외를 그대로 올림 — 원본을 썸네일 키에 올리지 않도록 호출부에서 건너뜀 (#142)
++        """
++        return await asyncio.to_thread(
++            ImageOptimizer._optimize_thumbnail_sync, file_content
++        )
+ 
+     @staticmethod
+     def get_optimized_filename(
