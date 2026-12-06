@@ -50,23 +50,8 @@
 <hr>
 
 ## 아키텍처
-### 업로드 흐름
-```mermaid
-sequenceDiagram
-    participant B as 브라우저
-    participant API as FastAPI (ECS)
-    participant S3 as Amazon S3
-    participant DB as PostgreSQL
-
-    B->>API: POST /photos/presigned-urls
-    API-->>B: Presigned PUT URL (최대 200개)
-    B->>S3: 사진 원본 직접 업로드
-    B->>API: POST /photos/confirm-upload
-    API->>S3: 원본 확인 (전용 검증 풀)
-    API->>DB: 사진 메타데이터 기록
-    API-->>B: 확인 결과
-    API->>S3: 썸네일 생성 후 업로드 (백그라운드, 전용 썸네일 풀)
-```
+### 시스템 아키텍처
+![시스템 아키텍처](docs/images/system-architecture.png)
 
 사진 원본은 API 서버를 거치지 않고 브라우저에서 S3로 바로 올라갑니다. <br>
 API 서버는 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성을 맡습니다. <br>
@@ -94,15 +79,8 @@ API 서버는 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성
 | 원인 | 업로드 확인 코드가 파일마다 S3를 이벤트 루프에서 동기로 차례차례 조회 |
 | 제약 | 전체를 비동기로 바꾸려면 동기 DB와 S3 호출 65곳을 고쳐야 해 회귀 위험이 큼 |
 
-#### 장애 흐름도
-```mermaid
-flowchart LR
-    A[사진 100장 확인 요청] --> B[S3 동기 조회를 차례차례 실행]
-    B --> C[이벤트 루프 약 19초 정지]
-    C --> D[갤러리 요청 대기]
-    C --> E[헬스체크 5초 안에 응답 실패]
-    E --> F[ECS가 서버 교체]
-```
+#### 수정 전후 구조
+![수정 전후 이벤트 루프 구조](docs/images/event-loop-before-after.png)
 
 #### 1단계: 재현 환경 만들기
 | 시도 | 결과 |
