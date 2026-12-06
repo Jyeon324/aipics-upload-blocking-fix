@@ -50,30 +50,42 @@
 <hr>
 
 ## 아키텍처
-### 운영 환경 전체 구조
-![AIPICS 운영 환경 전체 구조](docs/images/aipics-full-architecture.png)
+### 소프트웨어 아키텍처
+![AIPICS 소프트웨어 아키텍처 (C4 컨테이너 다이어그램)](docs/images/container-diagram.png)
 
-AIPICS 운영 환경은 CloudFront가 웹 정적 파일과 API 요청(`/api/*`)을 나누어 전달하는 구조입니다. <br>
-API 서버는 private subnet의 ECS Fargate에서 실행되고, DB는 별도 private subnet의 Multi-AZ RDS PostgreSQL과 읽기 전용 복제본으로 구성됩니다. <br>
-S3, Secrets Manager, CloudWatch 같은 AWS 서비스는 VPC 엔드포인트로 연결하고, AI 추론은 ECS RunTask로 별도 작업을 띄워 처리합니다. <br>
-인프라는 Terraform으로 dev와 prod를 나눠 관리하고, GitHub Actions에서 API 테스트와 웹 배포, Terraform 검사를 실행합니다. <br>
-이 인프라 구조는 제가 합류하기 전에 만들어져 인수받은 것이며, 이 저장소에서 다루는 제 작업은 아래 업로드 경로의 장애 수정입니다.
+AIPICS는 웹 앱, API 서버, AI 추론 작업, 파일 저장소, 데이터베이스로 나뉩니다. <br>
+행사 주최 측과 참가자는 웹 앱을 쓰고, 웹 앱은 API 서버를 호출합니다. <br>
+사진 원본은 API 서버를 거치지 않고 브라우저에서 S3로 바로 올라가며, API 서버는 업로드 확인과 썸네일 생성을 맡습니다. <br>
+이 저장소에서 다루는 장애는 **API 서버의 업로드 확인과 썸네일 생성**에서 일어났습니다.
+
+| 컨테이너 | 기술 | 역할 |
+| --- | --- | --- |
+| **웹 앱** | Next.js (S3 정적 파일, CloudFront) | 행사 관리, 사진 업로드, 갤러리 화면 |
+| **API 서버** | Python, FastAPI | 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성, 그 밖의 서비스 API |
+| **AI 추론 작업** | Python, ECS RunTask | 추론 작업을 따로 실행하고 결과를 API 서버로 콜백 |
+| **파일 저장소** | Amazon S3 | 사진 원본과 썸네일 |
+| **데이터베이스** | PostgreSQL (RDS) | 사용자, 행사, 사진 메타데이터 |
 
 <br>
 
-### 업로드 경로
-![업로드 경로](docs/images/system-architecture.png)
+### 시스템 아키텍처
+CloudFront가 웹 정적 파일과 API 요청(`/api/*`)을 나누어 전달합니다. <br>
+API 서버는 두 가용 영역의 private subnet에서 ECS Fargate로 실행되고, DB는 별도 private subnet의 Multi-AZ RDS PostgreSQL과 읽기 전용 복제본으로 구성됩니다. <br>
+S3, Secrets Manager, CloudWatch 같은 AWS 서비스는 VPC 엔드포인트로 연결합니다. <br>
+인프라는 Terraform으로 dev와 prod를 나눠 관리하고, GitHub Actions에서 API 테스트와 웹 배포, Terraform 검사를 실행합니다. <br>
+이 인프라 구조는 제가 합류하기 전에 만들어져 인수받은 것이며, 이 저장소에서 다루는 제 작업은 아래 업로드 경로의 장애 수정입니다.
 
-사진 원본은 API 서버를 거치지 않고 브라우저에서 S3로 바로 올라갑니다. <br>
-API 서버는 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성을 맡습니다. <br>
-문제는 이 중 **업로드 확인과 썸네일 생성**이 동기 S3 호출로 이벤트 루프를 막고 있던 것이었습니다.
+![AIPICS 시스템 아키텍처 (AWS)](docs/images/system-architecture-aws.png)
 
-| 구성 요소 | 설명 |
+| 번호 | 흐름 |
 | --- | --- |
-| **업로드 URL 발급** | 브라우저가 S3에 직접 올릴 수 있도록 Presigned PUT URL을 발급 |
-| **업로드 확인** | S3에 원본이 실제로 올라갔는지 확인하고 사진 메타데이터를 DB에 기록 |
-| **썸네일 작업** | S3 원본을 받아 WebP 썸네일로 변환해 다시 S3에 업로드 |
-| **헬스체크** | ECS가 30초마다 확인하고 5초 안에 응답이 없으면 실패로 처리 |
+| ① | 사용자가 CloudFront로 접속 |
+| ② | 웹 정적 파일은 S3에서 제공 |
+| ③ | `/api/*` 요청은 Application Load Balancer로 전달 |
+| ④ | ECS Fargate의 API 서버가 RDS PostgreSQL에 읽고 씀 |
+| ⑤ | API 서버는 VPC 엔드포인트를 거쳐 S3, Secrets Manager, CloudWatch에 접근 |
+| ⑥ | 사진 원본은 Presigned URL로 브라우저에서 S3에 직접 업로드 |
+| ⑦ | AI 추론은 ECS RunTask로 별도 작업을 실행 |
 
 <br>
 
@@ -90,8 +102,18 @@ API 서버는 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성
 | 원인 | 업로드 확인 코드가 파일마다 S3를 이벤트 루프에서 동기로 차례차례 조회 |
 | 제약 | 전체를 비동기로 바꾸려면 동기 DB와 S3 호출 65곳을 고쳐야 해 회귀 위험이 큼 |
 
-#### 수정 전후 구조
-![수정 전후 이벤트 루프 구조](docs/images/event-loop-before-after.png)
+#### 수정 후 업로드 확인 흐름도
+![업로드 확인 시퀀스 다이어그램](docs/images/upload-sequence.png)
+
+| 단계 | 내용 |
+| --- | --- |
+| 1 | 클라이언트가 S3 직접 업로드를 마친 뒤 업로드 확인을 요청 |
+| 2~4 | 이벤트 루프는 사진마다 원본 확인을 검증 풀(스레드 4개)에 맡기고 `asyncio.gather`로 함께 기다림 |
+| 5 | 확인된 사진의 메타데이터를 DB에 기록 |
+| 6 | `THUMBNAIL_CONCURRENCY`가 0보다 크면 썸네일 작업을 백그라운드로 예약 |
+| 7 | 성공과 실패 목록으로 바로 응답 |
+| 8~12 | 응답 뒤 썸네일 작업이 세마포어를 얻고, 썸네일 풀(스레드 2개)에서 원본을 받아 WebP로 바꾼 뒤 S3에 올림 |
+
 
 #### 1단계: 재현 환경 만들기
 | 시도 | 결과 |
@@ -181,6 +203,8 @@ async def thumbnail_job(event_id, upload_id):
 <br>
 
 #### 결과
+![수정 전후 이벤트 루프 구조](docs/images/event-loop-before-after.png)
+
 같은 재현 환경에서 측정한 결과입니다.
 
 | 항목 | 수정 전 | 수정 후 |
@@ -198,6 +222,8 @@ async def thumbnail_job(event_id, upload_id):
 ## Component & API URI Collection
 ### Upload Component
 행사 사진 업로드와 썸네일 생성을 담당하는 컴포넌트 <br>
+
+![Upload 컴포넌트 다이어그램](docs/images/upload-component.png)
 
 | 파일 | 설명 |
 | --- | --- |
