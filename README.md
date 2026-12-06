@@ -50,8 +50,19 @@
 <hr>
 
 ## 아키텍처
-### 시스템 아키텍처
-![시스템 아키텍처](docs/images/system-architecture.png)
+### 운영 환경 전체 구조
+![AIPICS 운영 환경 전체 구조](docs/images/aipics-full-architecture.png)
+
+AIPICS 운영 환경은 CloudFront가 웹 정적 파일과 API 요청(`/api/*`)을 나누어 전달하는 구조입니다. <br>
+API 서버는 private subnet의 ECS Fargate에서 실행되고, DB는 별도 private subnet의 Multi-AZ RDS PostgreSQL과 읽기 전용 복제본으로 구성됩니다. <br>
+S3, Secrets Manager, CloudWatch 같은 AWS 서비스는 VPC 엔드포인트로 연결하고, AI 추론은 ECS RunTask로 별도 작업을 띄워 처리합니다. <br>
+인프라는 Terraform으로 dev와 prod를 나눠 관리하고, GitHub Actions에서 API 테스트와 웹 배포, Terraform 검사를 실행합니다. <br>
+이 인프라 구조는 제가 합류하기 전에 만들어져 인수받은 것이며, 이 저장소에서 다루는 제 작업은 아래 업로드 경로의 장애 수정입니다.
+
+<br>
+
+### 업로드 경로
+![업로드 경로](docs/images/system-architecture.png)
 
 사진 원본은 API 서버를 거치지 않고 브라우저에서 S3로 바로 올라갑니다. <br>
 API 서버는 업로드 URL 발급, 업로드 확인과 기록, 썸네일 생성을 맡습니다. <br>
